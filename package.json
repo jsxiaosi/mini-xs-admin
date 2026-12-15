@@ -17,6 +17,7 @@
     "dev": "vite dev",
     "build": "vite build",
     "staging": "vite build --mode staging",
+    "sync:upstream": "node scripts/sync-upstream.mjs",
     "serve": "vite preview",
     "type:check": "vue-tsc --noEmit --skipLibCheck",
     "preview": "npm run build && vite preview",
