@@ -1,0 +1,137 @@
+name: Sync vue-xs-admin
+
+on:
+  repository_dispatch:
+    types: [sync-vue-xs-admin]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: sync-vue-xs-admin
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  SYNC_BRANCH: automation/sync-vue-xs-admin
+  HUSKY: '0'
+
+jobs:
+  sync:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Mini
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Fetch upstream and select the sync branch
+        id: upstream
+        run: |
+          git fetch --no-tags https://github.com/jsxiaosi/vue-xs-admin.git \
+            refs/heads/main:refs/remotes/upstream/main
+          upstream_sha=$(git rev-parse upstream/main)
+          echo "sha=$upstream_sha" >> "$GITHUB_OUTPUT"
+
+          if git merge-base --is-ancestor "$upstream_sha" HEAD; then
+            echo "Mini main already contains $upstream_sha."
+            exit 0
+          fi
+          echo "needed=true" >> "$GITHUB_OUTPUT"
+
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          sync_ref="refs/remotes/origin/$SYNC_BRANCH"
+          if git show-ref --verify --quiet "$sync_ref" &&
+             ! git merge-base --is-ancestor "$sync_ref" main; then
+            if [[ $(git log -1 --format=%ce "$sync_ref") != "$(git config user.email)" ]]; then
+              echo "::error::The sync branch has a manual commit. Review it before retrying."
+              exit 1
+            fi
+            git switch --create "$SYNC_BRANCH" "$sync_ref"
+            if git merge-base --is-ancestor "$upstream_sha" HEAD; then
+              echo "The sync branch already contains $upstream_sha."
+              exit 0
+            fi
+            git merge --no-edit main
+          else
+            git switch --create "$SYNC_BRANCH"
+          fi
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare upstream merge
+        if: steps.upstream.outputs.changed == 'true'
+        run: |
+          node scripts/sync-upstream.mjs upstream/main
+          git rev-parse --verify MERGE_HEAD
+          conflicts=$(git diff --name-only --diff-filter=U)
+          if [[ -n "$conflicts" ]]; then
+            printf 'Unresolved merge conflicts:\n%s\n' "$conflicts"
+            exit 1
+          fi
+
+      - name: Set up pnpm from the merged package.json
+        if: steps.upstream.outputs.changed == 'true'
+        uses: pnpm/action-setup@v6
+        with:
+          run_install: false
+
+      - name: Regenerate the lockfile and install
+        if: steps.upstream.outputs.changed == 'true'
+        run: |
+          pnpm install --lockfile-only --no-frozen-lockfile
+          pnpm install --frozen-lockfile
+          git add -- pnpm-lock.yaml
+
+      - name: Verify the merged project
+        if: steps.upstream.outputs.changed == 'true'
+        run: |
+          pnpm exec eslint .
+          pnpm type:check
+          pnpm build
+          git diff --exit-code
+          git -c core.hooksPath=/dev/null commit -m 'chore: 同步 vue-xs-admin'
+
+      - name: Push the sync branch and open a pull request
+        if: steps.upstream.outputs.needed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_SHA: ${{ steps.upstream.outputs.sha }}
+          CHANGED: ${{ steps.upstream.outputs.changed }}
+        run: |
+          if [[ "$CHANGED" == true ]]; then
+            git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
+              push origin "HEAD:refs/heads/$SYNC_BRANCH"
+          fi
+
+          pr_url=$(gh pr list --repo "$GITHUB_REPOSITORY" --state open \
+            --base main --head "$SYNC_BRANCH" \
+            --json isCrossRepository,url --jq '.[] | select(.isCrossRepository == false) | .url')
+          if [[ -n "$pr_url" ]]; then
+            echo "$pr_url"
+            exit 0
+          fi
+
+          body=$(mktemp)
+          cat > "$body" <<EOF
+          首次同步的上游提交 https://github.com/jsxiaosi/vue-xs-admin/commit/$UPSTREAM_SHA
+          合并前的新更新会追加到此分支。
+
+          请用 Create a merge commit 合并此 PR，以保留上游合并历史。
+          EOF
+          gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$SYNC_BRANCH" \
+            --title 'chore: 同步 vue-xs-admin' --body-file "$body"
