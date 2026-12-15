@@ -1,0 +1,24 @@
+name: Notify tauri-xs-admin
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  notify-tauri:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Request a Tauri Mini sync
+        env:
+          GH_TOKEN: ${{ secrets.TAURI_SYNC_TOKEN }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::warning::请在 mini-xs-admin 的 Actions secrets 中配置 TAURI_SYNC_TOKEN。"
+            exit 0
+          fi
+          gh api --method POST repos/jsxiaosi/tauri-xs-admin/dispatches \
+            --raw-field event_type=sync-mini-xs-admin
